@@ -23,7 +23,7 @@ use Prado\Web\UI\WebControls\TDataSourceControl;
  * name ({@see GAnalyticsReport::getRows()}):
  *
  * ```xml
- * <com:belisoful.GAnalytics.GAnalyticsReportDataSource ID="TopPages" Metrics="screenPageViews, activeUsers"
+ * <com:GAnalyticsReportDataSource ID="TopPages" Metrics="screenPageViews, activeUsers"
  *     Dimensions="pagePath" StartDate="7daysAgo" OrderBy="-screenPageViews" Limit="10" />
  * <com:TDataGrid DataSourceID="TopPages" AutoGenerateColumns="true" />
  * ```
@@ -37,6 +37,7 @@ use Prado\Web\UI\WebControls\TDataSourceControl;
  * | `Realtime` | false | A realtime report over the last 30 minutes; the dates are ignored |
  * | `RequestOptions` | none | Further request fields, such as `dimensionFilter`, as an array or a JSON object |
  * | `CacheExpire` | 3600 | The seconds a response is shared through the application cache ({@see GAnalyticsModule::runCachedReport()}); 0 runs every request |
+ * | `HtmlEncode` | true | Whether the text of the rows is HTML-encoded, since a visitor chooses page titles and most data controls render a cell as it is; false for a control that encodes, such as a list |
  * | `AnalyticsModule` | the first `GAnalyticsModule` | The module id whose property and credentials run the report |
  *
  * The properties live in the view state. A change raises `OnDataSourceViewChanged`, so a bound
@@ -286,7 +287,7 @@ class GAnalyticsReportDataSource extends TDataSourceControl
 			return;
 		}
 		$options = \is_array($value) ? $value : \json_decode((string) $value, true);
-		if (!\is_array($options)) {
+		if (!\is_array($options) || (\is_string($value) && $options !== [] && \array_is_list($options))) {
 			throw new TInvalidDataValueException('ganalytics_options_invalid', 'RequestOptions', (string) $value);
 		}
 		$this->setOption('RequestOptions', $options, []);
@@ -306,6 +307,22 @@ class GAnalyticsReportDataSource extends TDataSourceControl
 	public function setCacheExpire($value): void
 	{
 		$this->setViewState('CacheExpire', \max(0, TPropertyValue::ensureInteger($value)), static::DEFAULT_CACHE_EXPIRE);
+	}
+
+	/**
+	 * @return bool Whether the text of the rows is HTML-encoded. Defaults to true.
+	 */
+	public function getHtmlEncode(): bool
+	{
+		return $this->getViewState('HtmlEncode', true);
+	}
+
+	/**
+	 * @param mixed $value Whether the text of the rows is HTML-encoded; see {@see GAnalyticsReport::getEncodedRows()}.
+	 */
+	public function setHtmlEncode($value): void
+	{
+		$this->setOption('HtmlEncode', TPropertyValue::ensureBoolean($value), true);
 	}
 
 	/**

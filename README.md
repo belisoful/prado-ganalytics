@@ -113,7 +113,7 @@ The module arms the tag at `TPageService::onPreRunPage` and registers it at `TPa
 
 With `ContainerId="GTM-XXXXXXX"` the snippet also carries Google Tag Manager's loader, and the container's `<noscript>` frame is inserted at the top of the form (`ContainerNoScript`). A container alone (no Measurement ID) is a valid setup: the container carries the tags, and events from page code become `dataLayer.push({event: …})` for its triggers. `ContainerUrl` points the loader (and `ns.html` beside it) at a server-side tagging host.
 
-Every value is JavaScript-encoded on output (`TJavaScript::encode`), so an id or option value cannot break out of the script.
+Every value, and every parameter name, is JavaScript-encoded on output (`GAnalyticsModule::encodeScript()`), so an id, an option or an event parameter cannot break out of the script.
 
 ### Properties
 
@@ -134,7 +134,7 @@ Every value is JavaScript-encoded on output (`TJavaScript::encode`), so an id or
 | `ConsentDefaults` | none | Consent Mode defaults, emitted as `gtag('consent', 'default', …)` before the configuration |
 | `ConsentProvider` | none | An `IGAnalyticsConsentProvider`: a module id, an instance, or a `<consent>` element; its state for the visitor overrides `ConsentDefaults` |
 | `UserId` | none | The GA4 `user_id` for the request, set by application code; an application-defined stable id, never personal data |
-| `UserIdFromUser` | `false` | `true` derives `user_id` from the authenticated PRADO user: the HMAC-SHA256 of the user name under the security manager's validation key, stable per user and per application, so no name reaches Google; a guest has none |
+| `UserIdFromUser` | `false` | `true` derives `user_id` from the authenticated PRADO user: the HMAC-SHA256 of the user name under a key derived from the security manager's validation key, stable per user and per application, so no name reaches Google; a guest has none |
 | `TagUrl` | `https://www.googletagmanager.com/gtag/js` | The gtag.js host, for first-party or server-side tagging; must be an absolute http(s) URL |
 | `DataLayerName` | `dataLayer` | The data layer variable, for a page whose `dataLayer` another tag owns; passed to the scripts as `l` |
 | `AttachPageBehavior` | `true` | Attaches `GAnalyticsPageBehavior` to `TPage` |
@@ -148,7 +148,7 @@ Every value is JavaScript-encoded on output (`TJavaScript::encode`), so an id or
 
 ### Skipping the tag for a page
 
-The module raises `onPreRegisterScript` before it arms the tag. The event parameter is a `TEventParameter` whose `Parameter` is the `TPage` about to run; a handler that stops the event leaves that page without the tag:
+The module raises `onPreRegisterScript` before it arms the tag. The event parameter is a `TEventParameter` whose `Parameter` is the `TPage` about to run; a handler that stops the event leaves that page without the tag, and the page's own events are dropped (a call deferred on purpose is kept):
 
 ```xml
 <module id="belisoful/prado-ganalytics" MeasurementId="G-XXXXXXXXXX" OnPreRegisterScript="Application.Analytics.skipPrivatePages" />
@@ -203,7 +203,7 @@ class Checkout extends TPage
 }
 ```
 
-Event names follow GA4: a letter, then up to 39 letters, digits or underscores; an invalid name is refused (`ganalytics_event_name_invalid`). Deferred calls use the application session: a write opens it, a read opens it only when the request already carries a session cookie, so a visitor gets no session for nothing. Without a session module the calls are dropped and a notice is logged. A call made during rendering, after the page's calls were delivered, is deferred to the next page.
+Event names follow GA4: a letter, then up to 39 letters, digits or underscores; an invalid name is refused (`ganalytics_event_name_invalid`). Deferred calls use the application session: a write opens it, a read opens it only when the request already carries a session cookie, so a visitor gets no session for nothing. The session holds at most 100 calls; the oldest are dropped beyond that. A page without a form gets its calls in the head, and one with neither leaves them for the next page. Without a session module the calls are dropped and a notice is logged. A call made during rendering, after the page's calls were delivered, is deferred to the next page.
 
 ## Clicks in the browser
 
@@ -234,7 +234,7 @@ Three hooks turn framework events into analytics events, each opt-in:
 
 | Property | PRADO event | GA4 event |
 |---|---|---|
-| `TrackExceptions` | `TApplication::onError` | `exception` over the Measurement Protocol (the page will not render): `description` (class and message, 100 characters), `fatal`, `error_type`, and `status_code` for a `THttpException`. Needs `ApiSecret` |
+| `TrackExceptions` | `TApplication::onError` | `exception` over the Measurement Protocol (the page will not render): `description` (class and message, 100 characters), `fatal`, `error_type`, and `status_code` for a `THttpException`. Needs `ApiSecret`; nothing is sent while the module is inactive (`Enabled`, `EnabledModes`) or, in basic consent mode, before consent |
 | `TrackLogins` | `TAuthManager::onLogin`, `onLoginFailed`, `onLogout` of every auth manager module | `login` (deferred, a login is usually followed by a redirect), `login_failed` (on the page), `logout` (deferred), each with `method` = `LoginMethod`; no user name is sent |
 | `TrackValidationErrors` | `TPage::onPreRenderComplete` of a postback whose validators failed | `form_error` with `form_id` (the page path), `error_count`, and `validators` (the IDs) |
 
@@ -292,7 +292,7 @@ A consent management module (banner, categories, a consent log) implements `IGAn
 In basic mode the tag waits until one of `BasicConsentTypes` (`analytics_storage, ad_storage` by default) is granted in the effective consent (the provider's state over `ConsentDefaults`). The consent is checked again after the page's events, so:
 
 - a grant during a postback puts the tag on the page that renders;
-- a grant during an ActiveControl callback loads the tag into the page already open: a page without the tag carries a small loader function (`pradoGAnalyticsLoadTag`, no Google code and no request), and the callback calls it with the consent defaults, the `config` calls and the script URL, then runs the queued calls. It needs no `eval`, so it works under a nonce Content Security Policy;
+- a grant during an ActiveControl callback loads the tag into the page already open: every page in basic mode carries a small loader function (`pradoGAnalyticsLoadTag`, no Google code and no request), and the callback calls it with the consent defaults, the `config` calls and the script URL, then runs the queued calls. The function loads the tag once per page, so consent given in another tab, or given again after a withdrawal, works too. It needs no `eval`, so it works under a nonce Content Security Policy;
 - a withdrawal on a page that has the tag sends the `denied` update.
 
 Events queued before consent (`trackEvent()`, validation errors, deferred calls) are dropped with a notice. `prado-cli ganalytics/status` shows the mode.
@@ -357,7 +357,7 @@ The APIs need `PropertyId` (the numeric GA4 property id) and `Credentials`: an `
 
 ```php
 $report = $module->runReport(['activeUsers', 'screenPageViews'], ['pagePath'], '7daysAgo', 'today', ['limit' => 20]);
-$this->Grid->setDataSource($report->getRows());   // [['pagePath' => '/Home', 'activeUsers' => 12, 'screenPageViews' => 40], …]
+$this->Grid->setDataSource($report->getEncodedRows());   // [['pagePath' => '/Home', 'activeUsers' => 12, 'screenPageViews' => 40], …]
 $this->Grid->dataBind();
 
 $live = $module->runRealtimeReport(['activeUsers'], ['country']);
@@ -365,6 +365,8 @@ $api = $module->getDataApi();                     // runReport(), runRealtimeRep
 $admin = $module->getAdminApi();                  // listAccountSummaries(), listProperties(), listDataStreams(), listMeasurementProtocolSecrets(), createMeasurementProtocolSecret(), submitUserDeletion(), request()
 $module->deleteUserData($userId);                 // or ($clientId, 'clientId'): Google deletes the data collected before the returned time
 ```
+
+A visitor's browser chooses the page title and other dimension values, and a `TDataGrid` or `TRepeater` renders a value as it is. `getEncodedRows()` returns the rows with their text HTML-encoded for such a control; `getRows()` returns the raw text, for PHP code or a control that encodes.
 
 `GAnalyticsReport` is countable and iterable; its rows are associative arrays keyed by dimension and metric name with metric values cast to `int` or `float` by their type, and `getTotals()`, `getRowCount()`, `getMetadata()` and `getResponse()` expose the rest. `GAnalyticsDataApi::reportRequest()` and `realtimeRequest()` build the API's request bodies from names; any other request shape is passed as an array. A refused request throws `GAnalyticsApiException` with the status and Google's message.
 
@@ -389,6 +391,7 @@ In a template, a report is a data source and a realtime metric is a counter. An 
 | `Realtime` | `false` | A realtime report; the dates are ignored |
 | `RequestOptions` | none | Further request fields, such as `dimensionFilter` (a JSON object) |
 | `CacheExpire` | 3600 | Seconds a response is shared through the application cache |
+| `HtmlEncode` | `true` | HTML-encodes the text of the rows, for a control that renders a value as it is (`TDataGrid`, `TRepeater`); `false` for a control that encodes, such as a list |
 | `AnalyticsModule` | the first module | The module whose property and credentials run it |
 
 | `GAnalyticsRealtimeCounter` | Default | Meaning |
@@ -399,7 +402,7 @@ In a template, a report is a data source and a realtime metric is a counter. An 
 | `CacheExpire` | 60 | Seconds a value is shared, so every visitor's counter costs one API request per period |
 | `ErrorText`, `CssClass`, `AnalyticsModule` | empty, empty, the first module | The text while the value cannot be read (logged), the `<span>` class, the module |
 
-Both run through `runCachedReport($request, $realtime, $expire)`, which shares a response across visitors when the application has a cache module.
+Both run through `runCachedReport($request, $realtime, $expire)`, which shares a response across visitors when the application has a cache module, and a refused request for up to 30 seconds.
 
 ### Realtime
 
@@ -415,7 +418,7 @@ The Data API is pull-only; Google offers no push channel for realtime data. `pol
 
 ## Content Security Policy
 
-With `AmendCsp` (the default) the module adds the hosts the tag needs to every `THttpHeaderCsp` of every `THttpHeadersManager` in the application when it hooks the application: `https://*.googletagmanager.com` to `script-src`, and the `google-analytics.com`, `analytics.google.com` and `googletagmanager.com` wildcards to `connect-src` and `img-src`, plus the `TagUrl` and `ContainerUrl` origins when they are not Google hosts. A directive is amended when it exists, or created from `default-src` when only that exists, so the browser's fallback stays in force; a policy that restricts neither is left alone. The module's `getCspSources()` lists the hosts, and `amendCspHeader($csp)` amends one header for a policy the module cannot see. The per-request nonce of a `NONCE` policy is emitted on the tag's script elements by `TJavaScript`.
+With `AmendCsp` (the default) the module adds the hosts the tag needs to every `THttpHeaderCsp` of every `THttpHeadersManager` in the application when it hooks the application: `https://*.googletagmanager.com` to `script-src`, and the `google-analytics.com`, `analytics.google.com` and `googletagmanager.com` wildcards to `connect-src` and `img-src`, plus the `TagUrl` and `ContainerUrl` origins when they are not Google hosts. A directive is amended when it exists, or created from `default-src` when only that exists, so the browser's fallback stays in force; a policy that restricts neither is left alone. The module's `getCspSources()` lists the hosts, and `amendCspHeader($csp)` amends one header for a policy the module cannot see. The per-request nonce of a `NONCE` policy is emitted on the tag's script elements by `TJavaScript`. With a container and `ContainerNoScript` the container's host is added to `frame-src`, and an existing `script-src-elem` is amended like `script-src`.
 
 Two framework notes for a CSP setup: the response module must name the headers manager (`<module id="response" class="THttpResponse" HeadersManager="headers" />`), and the security manager should carry a configured `ValidationKey`, because `THttpHeaderCsp` reads the security manager for its nonce while the modules initialize, before the application state that holds a generated key is loaded; a generated key then differs per request and postbacks fail with "Page state is corrupted".
 

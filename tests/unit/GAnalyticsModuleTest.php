@@ -26,6 +26,7 @@ use Prado\Util\TPluginModule;
 use Prado\Web\HttpHeaders\TCspDirective;
 use Prado\Web\HttpHeaders\THttpHeaderCsp;
 use Prado\Web\HttpHeaders\THttpHeadersManager;
+use Prado\Web\Javascripts\TJavaScriptLiteral;
 use Prado\Web\Services\TPageService;
 use Prado\Web\THttpCookie;
 use Prado\Web\UI\ActiveControls\TCallbackClientScript;
@@ -87,6 +88,13 @@ class GAnalyticsModuleTest extends TestCase
 		if (Prado::getApplication() !== $this->_app) {
 			Prado::setApplication($this->_app);
 		}
+	}
+
+	/** Gives a page the form a rendered page has, which the queued calls are written into. */
+	private function formed(TPage $page): TPage
+	{
+		$page->setForm(new TForm());
+		return $page;
 	}
 
 	private function probe(?string $id = self::ID): ProbeGAnalyticsModule
@@ -410,7 +418,7 @@ class GAnalyticsModuleTest extends TestCase
 	{
 		$module = $this->probe();
 		$module->setTrackValidationErrors(true);
-		$page = new PostBackPage();
+		$page = $this->formed(new PostBackPage());
 		$page->setPagePath('Account.Register');
 		$ok = new TRequiredFieldValidator();
 		$ok->setID('emailRequired');
@@ -782,7 +790,8 @@ class GAnalyticsModuleTest extends TestCase
 		self::assertNull($module->getEffectiveUserId(), 'Off by default.');
 
 		$module->setUserIdFromUser(true);
-		$expected = \hash_hmac('sha256', 'alice', 'validation-key');
+		$key = \hash_hmac('sha256', GAnalyticsModule::USER_ID_KEY_LABEL, 'validation-key', true);
+		$expected = \hash_hmac('sha256', 'alice', $key);
 		self::assertSame($expected, $module->getEffectiveUserId());
 		self::assertSame(['user_id' => $expected], $module->getEffectiveConfigOptions());
 		self::assertStringNotContainsString('alice', $module->getTagScript(), 'The name never reaches the page.');
@@ -809,7 +818,8 @@ class GAnalyticsModuleTest extends TestCase
 		$module->setUserIdFromUser(true);
 		$this->_app->setUser(new FakeUser('alice', false));
 		self::assertSame($module->getEffectiveUserId(), $module->getUserIdForName('alice'));
-		self::assertSame(\hash_hmac('sha256', 'bob', 'validation-key'), $module->getUserIdForName('bob'), 'Any name, logged in or not.');
+		self::assertSame(\hash_hmac('sha256', 'bob', \hash_hmac('sha256', GAnalyticsModule::USER_ID_KEY_LABEL, 'validation-key', true)), $module->getUserIdForName('bob'), 'Any name, logged in or not.');
+		self::assertNotSame(\hash_hmac('sha256', 'bob', 'validation-key'), $module->getUserIdForName('bob'), 'Not a signature under the key that signs the page state.');
 	}
 
 	public function testDeleteUserDataSubmitsToTheProperty()
@@ -838,7 +848,7 @@ class GAnalyticsModuleTest extends TestCase
 	public function testCallsQueuedForThePageAreWrittenAtTheEndOfTheForm()
 	{
 		$module = $this->probe();
-		$page = new TPage();
+		$page = $this->formed(new TPage());
 		self::assertTrue($module->registerPageScripts($page));
 		$module->trackEvent('sign_up', ['method' => 'form']);
 		$module->updateConsent(['analytics_storage' => 'granted']);
@@ -880,7 +890,7 @@ class GAnalyticsModuleTest extends TestCase
 		self::assertSame([['event', 'login', ['method' => 'form']], ['event', 'purchase']], $module->deferred());
 		self::assertSame([], $module->getQueuedCalls());
 
-		$page = new TPage();
+		$page = $this->formed(new TPage());
 		$module->registerPageScripts($page);
 		$module->trackEvent('page_event');
 		self::assertSame(3, $module->flushCalls($page));
@@ -928,7 +938,7 @@ class GAnalyticsModuleTest extends TestCase
 
 			$session->started = false;
 			$cookies->add($cookie);
-			$next = new TPage();
+			$next = $this->formed(new TPage());
 			$module->registerPageScripts($next);
 			self::assertSame(2, $module->flushCalls($next), 'With a session cookie the deferred calls are read.');
 			self::assertSame(2, $session->opens);
@@ -1633,7 +1643,7 @@ class GAnalyticsModuleTest extends TestCase
 		$module->setConsentMode('basic');
 		$consent = new FakeConsentModule();
 		$module->setConsentProvider($consent);
-		$page = new TPage();
+		$page = $this->formed(new TPage());
 		$module->registerPageScripts($page);
 		$consent->state = ['analytics_storage' => 'granted'];
 		$module->updateConsent(['analytics_storage' => 'granted']);
@@ -1684,7 +1694,7 @@ class GAnalyticsModuleTest extends TestCase
 		$consent->state = ['analytics_storage' => 'denied'];
 		$module->updateConsent(['analytics_storage' => 'denied']);
 		$module->preRenderCompleteHandler($loaded, null);
-		self::assertSame([['gtag' => ['consent', 'update', ['analytics_storage' => 'denied']]]], $loaded->client->getClientFunctionsToExecute(), 'a withdrawal reaches the tag already on the page');
+		self::assertSame([[GAnalyticsModule::CALL_FUNCTION => ['consent', 'update', ['analytics_storage' => 'denied']]]], $loaded->client->getClientFunctionsToExecute(), 'a withdrawal reaches the tag already on the page');
 	}
 
 	public function testTagLoaderOptions()
@@ -1763,5 +1773,174 @@ class GAnalyticsModuleTest extends TestCase
 		} finally {
 			Prado::setApplication($this->_app);
 		}
+	}
+
+	// =========================================================================
+	// Encoding, gates and limits
+	// =========================================================================
+
+	public function testParameterNamesAndEmptyStringsAreEncoded()
+	{
+		$module = $this->module();
+		self::assertSame('gtag("event", "search", {\'a\u0027:1});alert(1)\/\/\':"x",\'empty\':"",\'\u003C\/script\u003E\':["","b"]});', $module->getCallsScript([['event', 'search', ["a':1});alert(1)//" => 'x', 'empty' => '', '</script>' => ['', 'b']]]]));
+		self::assertSame('{\'n\':1,\'f\':1.5,\'t\':true,\'z\':null,\'e\':[]}', GAnalyticsModule::encodeScript(['n' => 1, 'f' => 1.5, 't' => true, 'z' => null, 'e' => []]));
+		self::assertSame('NaN', GAnalyticsModule::encodeScript(NAN));
+		self::assertSame('{\'p\':"v"}', GAnalyticsModule::encodeScript((object) ['p' => 'v']));
+		self::assertSame('window.x', GAnalyticsModule::encodeScript(new TJavaScriptLiteral('window.x')));
+		self::assertSame('"a\ufffd"', GAnalyticsModule::encodeScript("a\xB1"), 'Invalid bytes are replaced.');
+	}
+
+	public function testACallbackCallWithInvalidBytesIsDelivered()
+	{
+		$module = $this->probe();
+		$page = new CallbackPage();
+		$module->registerPageScripts($page);
+		$module->trackEvent('search', ['search_term' => "a\xB1"]);
+		$module->preRenderCompleteHandler($page, null);
+		self::assertSame([['gtag' => ['event', 'search', ['search_term' => "a\u{FFFD}"]]]], $page->client->getClientFunctionsToExecute());
+	}
+
+	public function testExceptionsAreNotReportedWhileInactiveOrBeforeBasicConsent()
+	{
+		$module = $this->probe();
+		$module->setApiSecret('s3cret');
+		$module->setEnabled(false);
+		self::assertFalse($module->errorHandler($this->_app, new \RuntimeException('x')));
+		$module->setEnabled(true);
+		$module->setEnabledModes($this->_app->getMode() === TApplicationMode::Normal ? 'Debug' : 'Normal');
+		self::assertFalse($module->errorHandler($this->_app, new \RuntimeException('x')));
+		$module->setEnabledModes(null);
+		$module->setConsentMode('basic');
+		$consent = new FakeConsentModule();
+		$module->setConsentProvider($consent);
+		self::assertFalse($module->errorHandler($this->_app, new \RuntimeException('x')), 'No consent.');
+		self::assertCount(0, $module->protocol->posts);
+		$consent->state = ['analytics_storage' => 'granted'];
+		self::assertTrue($module->errorHandler($this->_app, new \RuntimeException('x')));
+	}
+
+	public function testBasicModeCallbackAsksThePageWhetherItHasTheTag()
+	{
+		$module = $this->probe();
+		$module->setConsentMode('basic');
+		$consent = new FakeConsentModule();
+		$module->setConsentProvider($consent);
+
+		// The consent came from another tab: the page may lack the tag, so the loader runs first.
+		$consent->state = ['analytics_storage' => 'granted'];
+		$page = new CallbackPage();
+		$module->registerPageScripts($page);
+		$module->trackEvent('clicked');
+		$module->preRenderCompleteHandler($page, null);
+		self::assertSame([GAnalyticsModule::LOADER_FUNCTION, 'gtag'], \array_map(fn ($call) => \array_key_first($call), $page->client->getClientFunctionsToExecute()));
+
+		// The consent was withdrawn elsewhere: only the consent call goes out, guarded.
+		$consent->state = ['analytics_storage' => 'denied'];
+		$page = new CallbackPage();
+		$module->registerPageScripts($page);
+		$module->trackEvent('clicked');
+		$module->updateConsent(['ad_storage' => 'denied']);
+		$module->preRenderCompleteHandler($page, null);
+		self::assertSame([[GAnalyticsModule::CALL_FUNCTION => ['consent', 'update', ['ad_storage' => 'denied']]]], $page->client->getClientFunctionsToExecute());
+
+		$consent->state = ['analytics_storage' => 'granted'];
+		$full = $this->formed(new TPage());
+		$module->registerPageScripts($full);
+		$module->preRenderCompleteHandler($full, null);
+		self::assertTrue($full->getClientScript()->isBeginScriptRegistered(GAnalyticsModule::LOADER_FUNCTION), 'A page with the tag carries the loader too.');
+		self::assertStringContainsString('f.loaded=true;w.', $module->getTagLoaderFunctionScript(true));
+		self::assertStringContainsString('f.loaded=false;w.', $module->getTagLoaderFunctionScript());
+	}
+
+	public function testAGuardedDataLayerCallRunsOnlyWithTheTag()
+	{
+		$module = $this->probe(null);
+		$module->setContainerId('GTM-ABC1234');
+		$module->setConsentMode('basic');
+		$consent = new FakeConsentModule();
+		$module->setConsentProvider($consent);
+		$consent->state = ['analytics_storage' => 'granted'];
+		$page = new CallbackPage();
+		$module->registerPageScripts($page);
+		$consent->state = [];
+		$module->trackEvent('clicked');
+		$module->preRenderCompleteHandler($page, null);
+		self::assertStringContainsString('if(window.pradoGAnalyticsLoadTag&&pradoGAnalyticsLoadTag.loaded){dataLayer.push(', \json_encode($page->client->getClientFunctionsToExecute()));
+	}
+
+	public function testAPageWithoutAFormDeliversInTheHeadOrOnTheNextPage()
+	{
+		$module = $this->probe();
+		$headed = new HeadedPage();
+		$headed->attachHead();
+		$module->registerPageScripts($headed);
+		$module->trackEvent('seen');
+		$module->preRenderCompleteHandler($headed, null);
+		self::assertTrue($headed->getClientScript()->isHeadScriptRegistered(GAnalyticsModule::CALLS_SCRIPT_KEY));
+
+		$bare = new TPage();
+		$module->registerPageScripts($bare);
+		$module->trackEvent('kept');
+		self::assertSame(0, $module->flushCalls($bare));
+		self::assertSame([['event', 'kept']], $module->deferred(), 'Neither a form nor a head: the next page delivers it.');
+	}
+
+	public function testASkippedPageKeepsOnlyDeferredCallsAndTheSessionIsCapped()
+	{
+		$module = $this->probe();
+		$skip = fn ($sender, $param) => $param->setStopped(true);
+		$module->attachEventHandler('onPreRegisterScript', $skip);
+		self::assertFalse($module->registerPageScripts(new TPage()));
+		$module->trackEvent('private_page');
+		self::assertSame([], $module->deferred(), 'An event of a page without the tag does not reach the next one.');
+		$module->trackEvent('login', [], true);
+		self::assertSame([['event', 'login']], $module->deferred());
+
+		for ($i = 0; $i < GAnalyticsModule::MAX_DEFERRED_CALLS; $i++) {
+			$module->trackEvent('e' . $i, [], true);
+		}
+		self::assertCount(GAnalyticsModule::MAX_DEFERRED_CALLS, $module->deferred());
+		self::assertSame(['event', 'e0'], $module->deferred()[0], 'The oldest call is dropped.');
+	}
+
+	public function testTheClientIdSurvivesCookieValidation()
+	{
+		$module = $this->probe();
+		$_COOKIE['_ga'] = 'GA1.1.1234567890.1700000000';
+		try {
+			self::assertSame('1234567890.1700000000', $module->getClientId(), 'PRADO discards an unsigned cookie when it validates cookies.');
+			$_COOKIE['_ga'] = ['x'];
+			self::assertNull($module->getClientId());
+		} finally {
+			unset($_COOKIE['_ga']);
+		}
+	}
+
+	public function testNamesAndOptionsAreCheckedStrictly()
+	{
+		self::assertFalse(GAnalyticsModule::isEventName("purchase\n"));
+		$module = $this->module();
+		$module->setConsentDefaults('{}');
+		self::assertSame([], $module->getConsentDefaults());
+		$this->expectException(TInvalidDataValueException::class);
+		$module->setConsentDefaults('["denied"]');
+	}
+
+	public function testCspFramesAndScriptElements()
+	{
+		$module = $this->module();
+		$module->setContainerId('GTM-ABC1234');
+		self::assertSame(['https://*.googletagmanager.com'], $module->getCspSources()[TCspDirective::FrameSrc]);
+		$csp = new THttpHeaderCsp();
+		$csp->setPolicies([TCspDirective::DefaultSrc => "'self'", TCspDirective::ChildSrc => 'child.example.com', TCspDirective::ScriptSrcElem => "'self'"]);
+		$module->amendCspHeader($csp);
+		$policy = fn (string $name): string => \implode(' ', (array) $csp->getPolicy($name));
+		self::assertStringContainsString('googletagmanager.com', $policy(TCspDirective::ScriptSrcElem));
+		self::assertStringContainsString('child.example.com', $policy(TCspDirective::FrameSrc), 'frame-src falls back to child-src.');
+		self::assertStringContainsString('googletagmanager.com', $policy(TCspDirective::FrameSrc));
+		$module->setContainerUrl('https://metrics.example.com/gtm.js');
+		self::assertSame(['https://metrics.example.com'], $module->getCspSources()[TCspDirective::FrameSrc]);
+		$module->setContainerNoScript(false);
+		self::assertArrayNotHasKey(TCspDirective::FrameSrc, $module->getCspSources());
 	}
 }

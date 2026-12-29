@@ -43,7 +43,6 @@ class GAnalyticsPersonalDataProviderTest extends TestCase
 		// The application never forgets a module; the ones this test added are removed so the
 		// provider's discovery of "the first" module sees only its own test's modules.
 		$property = new \ReflectionProperty(TApplication::class, '_modules');
-		$property->setAccessible(true);
 		$modules = $property->getValue($this->_app);
 		foreach ($this->_ids as $id) {
 			unset($modules[$id]);

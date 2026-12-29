@@ -14,7 +14,7 @@ The next release is 0.1.0. It brings the extension to PRADO 4.4 and its current 
 - `ConsentDefaults`: Consent Mode defaults, emitted as `gtag('consent', 'default', …)` before the configuration.
 - `TagUrl`: the script host, for first-party or server-side tagging.
 - `AdditionalMeasurementIds` (further `gtag('config')` tags), `EnabledModes` (the `TApplicationMode`s the tag runs in), `PagePathAsContentGroup` (the page path as GA4 `content_group`), `DataLayerName`.
-- `UserId`, and `UserIdFromUser`: the GA4 `user_id` as an HMAC of the authenticated PRADO user's name under the security manager's validation key.
+- `UserId`, and `UserIdFromUser`: the GA4 `user_id` as an HMAC of the authenticated PRADO user's name under a key derived from the security manager's validation key.
 - Events from page code: `trackEvent()`, `updateConsent()`, `setUserProperties()`, `gtag()` and `queueCall()` queue `gtag()` calls delivered at `TPage::onPreRenderComplete`, as a script block on a full page or through the callback client on an ActiveControl callback; deferred calls survive a redirect in the session.
 - `GAnalyticsPageBehavior`, a class behavior the module attaches to `TPage` (`AttachPageBehavior`), so pages call `$this->trackEvent(…)` and `$this->getGAnalytics()`.
 - `GAnalyticsMeasurementProtocol` and `sendEvent()`: events from PHP over the Measurement Protocol (`ApiSecret`), under the visitor's `_ga` client id (`getClientId()`), timestamped from PRADO's clock; `DebugMode` uses the validation endpoint.
@@ -50,6 +50,9 @@ The next release is 0.1.0. It brings the extension to PRADO 4.4 and its current 
 - `runCachedReport()`: a report shared through the application cache for a number of seconds; `findModule()`: the application's analytics module by id or type.
 - End-to-end application `tests/playwright/app-controls` and `controls.spec.js` for the listener, tabs, views, wizard, paging and the counter.
 
+- `GAnalyticsReport::getEncodedRows()` and the `HtmlEncode` property of `GAnalyticsReportDataSource` (default `true`): report rows with their text HTML-encoded, for controls that render a value as it is.
+- `GAnalyticsModule::encodeScript()`: a value as a JavaScript expression, with the names of a map encoded too.
+
 ### Changed
 - Requires PHP 8.2+ and PRADO `^4.4@dev`. The bootstrap class is declared under `extra.prado.bootstrap`.
 - The Measurement ID is validated (`G-`, `AW-`, `DC-`, `GT-`, `UA-` forms); an invalid module property is refused when set, and an invalid application parameter when the page runs.
@@ -73,6 +76,21 @@ The next release is 0.1.0. It brings the extension to PRADO 4.4 and its current 
 - The string `'0'` is a value, not an empty one, for `UserId`, `ApiSecret`, `AccessToken`, `Key`, the endpoints and the other optional properties (`TPropertyValue::ensureNullIf()` with `FILTER_EMPTY`).
 - The configuration examples resolve `KeyFile` against the application's base path (`protected`), so `KeyFile="ga4-key.json"` names `protected/ga4-key.json`.
 - Error messages are ICU MessageFormat patterns under PRADO 4.4: the apostrophes around placeholders are doubled, so `''{0}''` renders the quoted argument.
+
+- The derived `user_id` is keyed apart from the validation key, which also signs PRADO's page state: the published id was a valid page state signature of the user name.
+- The names of event parameters and options are JavaScript-encoded, not only their values; an empty string is no longer dropped on a full page; invalid bytes become U+FFFD.
+- `TrackExceptions` sends nothing while the module is inactive or, in basic consent mode, before consent.
+- `GAnalyticsPrivacyConsentProvider::setConsentState()` grants a category only when every one of its consent types is granted.
+- Basic consent mode: the open page decides whether it has the tag, so consent given in another tab, or again after a withdrawal, loads the tag once and loses no event.
+- An error object from the token endpoint is a `GAnalyticsApiException` instead of a `TypeError`; clearing `Key` or `KeyFile` drops the access token.
+- `AmendCsp` adds the container's `<noscript>` frame to `frame-src` and amends an existing `script-src-elem`.
+- The privacy and personal data providers find a lazily loaded analytics module.
+- `getClientId()` reads the `_ga` cookie when `THttpRequest::EnableCookieValidation` is on.
+- Queued calls on a page without a form are written in the head, or wait for the next page; an event of a page left without the tag by `onPreRegisterScript` is dropped; the session holds at most 100 deferred calls.
+- A refused report is shared through the application cache for up to 30 seconds.
+- `ganalytics/report` and `ganalytics/properties` replace control characters, so a page title cannot send escape sequences to the terminal.
+- An HTTP request ends by its `Timeout` even when the body arrives slowly, and does not follow a redirect.
+- Input checks: a trailing newline in an event name or id, a JSON list where an object is expected, a non-finite ecommerce value, an array as an item or transaction id, and array-valued cookies.
 
 ### Upgrading from 0.0.1
 - **PRADO 4.4 and PHP 8.2** are required.

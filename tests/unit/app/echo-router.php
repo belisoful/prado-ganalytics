@@ -7,6 +7,19 @@
  */
 $status = (int) ($_GET['status'] ?? 200);
 http_response_code($status);
+if (isset($_GET['location'])) {
+	header('Location: ' . $_GET['location'], true, $status);
+	return true;
+}
+if (isset($_GET['drip'])) {
+	// One byte every 0.2 seconds, `drip` times.
+	for ($i = 0; $i < (int) $_GET['drip']; $i++) {
+		echo '.';
+		flush();
+		usleep(200_000);
+	}
+	return true;
+}
 if (isset($_GET['body'])) {
 	header('Content-Type: text/plain');
 	echo $_GET['body'];

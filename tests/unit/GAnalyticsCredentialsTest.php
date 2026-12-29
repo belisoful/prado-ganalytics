@@ -266,4 +266,27 @@ class GAnalyticsCredentialsTest extends TestCase
 		$this->expectException(TInvalidDataValueException::class);
 		$credentials->setTimeout('0');
 	}
+
+	public function testAnErrorObjectAndAClearedKey()
+	{
+		$credentials = $this->credentials();
+		self::assertSame('ya29.first', $credentials->getAccessToken());
+		$credentials->setKey('');
+		try {
+			$credentials->getAccessToken();
+			self::fail('Expected an exception');
+		} catch (TConfigurationException $e) {
+			self::assertCount(1, $credentials->requests, 'The old token is not used without its key.');
+		}
+		$failing = new RecordingServiceAccountCredentials();
+		$failing->setKey(['client_email' => 'other@project'] + $this->key());
+		$failing->answer(['error' => ['code' => 503, 'message' => 'Backend unavailable', 'status' => 'UNAVAILABLE']], 503);
+		try {
+			$failing->getAccessToken();
+			self::fail('Expected an exception');
+		} catch (GAnalyticsApiException $e) {
+			self::assertSame(503, $e->getStatusCode());
+			self::assertStringContainsString('Backend unavailable', $e->getMessage());
+		}
+	}
 }

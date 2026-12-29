@@ -123,7 +123,9 @@ class GAnalyticsServiceAccountCredentials extends TComponent implements IGAnalyt
 		[$status, $response] = $this->transport('POST', $this->getTokenUri(), ['Content-Type: application/x-www-form-urlencoded'], $body, $this->getTimeout());
 		$data = \is_string($response) ? \json_decode($response, true) : null;
 		if ($status < 200 || $status >= 300 || !\is_array($data) || !isset($data['access_token'])) {
-			throw new GAnalyticsApiException($status, \is_array($data) ? $data : [], \is_array($data) ? ($data['error_description'] ?? $data['error'] ?? null) : null);
+			// OAuth errors are strings; Google's front end answers with an `error` object, which the exception reads itself.
+			$detail = \is_array($data) ? ($data['error_description'] ?? $data['error'] ?? null) : null;
+			throw new GAnalyticsApiException($status, \is_array($data) ? $data : [], \is_string($detail) ? $detail : null);
 		}
 		$expiresIn = (int) ($data['expires_in'] ?? static::TOKEN_LIFETIME);
 		return [(string) $data['access_token'], $now + $expiresIn];
@@ -235,6 +237,7 @@ class GAnalyticsServiceAccountCredentials extends TComponent implements IGAnalyt
 		$value = TPropertyValue::ensureNullIf($value, TPropertyValue::FILTER_TRIM_VALUE | TPropertyValue::FILTER_EMPTY);
 		if ($value === null) {
 			$this->_key = null;
+			$this->forgetToken();
 			return;
 		}
 		$key = \is_array($value) ? $value : \json_decode(\trim((string) TPropertyValue::ensureString($value)), true);
@@ -264,6 +267,7 @@ class GAnalyticsServiceAccountCredentials extends TComponent implements IGAnalyt
 		$value = TPropertyValue::ensureNullIf($value, TPropertyValue::FILTER_TRIM_VALUE | TPropertyValue::FILTER_EMPTY);
 		if ($value === null) {
 			$this->_keyFile = null;
+			$this->forgetToken();
 			return;
 		}
 		$path = \trim((string) TPropertyValue::ensureString($value));

@@ -24,7 +24,7 @@ use Prado\Web\UI\WebControls\TDataSourceView;
 class GAnalyticsReportDataSourceView extends TDataSourceView
 {
 	/**
-	 * Runs the data source's report.
+	 * Runs the data source's report. The text is HTML-encoded with {@see GAnalyticsReportDataSource::getHtmlEncode() HtmlEncode}.
 	 * @param mixed $parameters The select parameters; the report takes none.
 	 * @throws \Prado\Exceptions\TConfigurationException When the report cannot be configured.
 	 * @throws GAnalyticsApiException When the API refuses the request.
@@ -34,6 +34,7 @@ class GAnalyticsReportDataSourceView extends TDataSourceView
 	{
 		$source = $this->getDataSource();
 		\assert($source instanceof GAnalyticsReportDataSource);
-		return new TList($source->getReport()->getRows());
+		$report = $source->getReport();
+		return new TList($source->getHtmlEncode() ? $report->getEncodedRows() : $report->getRows());
 	}
 }

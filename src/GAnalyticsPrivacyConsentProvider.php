@@ -47,13 +47,13 @@ use Prado\TPropertyValue;
  * ```
  *
  * The consent module is `ConsentModule` (a module id) or the application's first module with
- * `getConsent()`, `setConsent()` and an `onConsentChanged` event; the analytics module is
+ * `getConsent()`, `setConsent()` and an `onConsentChanged` event (a lazily loaded one is named); the analytics module is
  * `AnalyticsModule` or the first `GAnalyticsModule`. No class of `belisoful/prado-privacy` is
  * referenced, so neither package depends on the other.
  *
  * `GAnalyticsModule::updateConsent()` calls made by application code are written back to the
  * consent module through {@see setConsentState()} with the source `api`: a category is granted
- * when every one of its types is granted.
+ * when every one of its types is granted, and denied when any is denied.
  *
  * @author Brad Anderson <belisoful@icloud.com>
  */
@@ -144,8 +144,9 @@ class GAnalyticsPrivacyConsentProvider extends TModule implements IGAnalyticsCon
 
 	/**
 	 * Writes Google consent types back to the consent module as a choice with the source `api`.
-	 * A category takes a decision when any of its types is given: granted when every given type
-	 * is granted. A call made while forwarding the module's own change is ignored.
+	 * A category is denied when any of its types is denied, and granted when every one of its types
+	 * is given and granted. Some of its types granted and the others left out is no decision on the
+	 * category, so the visitor's choice is never widened to a type it did not name. A call made while forwarding the module's own change is ignored.
 	 * @param array<string, string> $state Google consent type => `granted` or `denied`
 	 */
 	public function setConsentState(array $state): void
@@ -156,8 +157,10 @@ class GAnalyticsPrivacyConsentProvider extends TModule implements IGAnalyticsCon
 		$choice = [];
 		foreach ($this->getCategoryMap() as $category => $types) {
 			$given = \array_intersect_key($state, \array_flip($types));
-			if ($given !== []) {
-				$choice[$category] = !\in_array('denied', $given, true);
+			if (\in_array('denied', $given, true)) {
+				$choice[$category] = false;
+			} elseif ($given !== [] && \count($given) === \count(\array_unique($types))) {
+				$choice[$category] = true;
 			}
 		}
 		if ($choice !== []) {
@@ -229,15 +232,7 @@ class GAnalyticsPrivacyConsentProvider extends TModule implements IGAnalyticsCon
 	 */
 	public function getAnalyticsModule(): ?GAnalyticsModule
 	{
-		$app = $this->getApplication();
-		if ($this->_analyticsModule !== '') {
-			$module = $app->getModule($this->_analyticsModule);
-			return $module instanceof GAnalyticsModule ? $module : null;
-		}
-		foreach ($app->getModulesByType(GAnalyticsModule::class) as $module) {
-			return $module;
-		}
-		return null;
+		return GAnalyticsModule::findModule($this->_analyticsModule);
 	}
 
 	/**
@@ -270,7 +265,7 @@ class GAnalyticsPrivacyConsentProvider extends TModule implements IGAnalyticsCon
 			return $this;
 		}
 		$map = \is_array($value) ? $value : \json_decode((string) $value, true);
-		if (!\is_array($map)) {
+		if (!\is_array($map) || (\is_string($value) && $map !== [] && \array_is_list($map))) {
 			throw new TInvalidDataValueException('ganalytics_category_map_invalid', (string) $value);
 		}
 		$normalized = [];

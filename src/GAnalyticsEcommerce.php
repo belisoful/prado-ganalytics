@@ -90,14 +90,14 @@ class GAnalyticsEcommerce
 			}
 		}
 		if (isset($params['currency'])) {
-			$params['currency'] = \strtoupper(\trim((string) $params['currency']));
+			$params['currency'] = \strtoupper(static::text($params['currency']));
 			if (!\preg_match('/^[A-Z]{3}$/', $params['currency'])) {
 				throw new TInvalidDataValueException('ganalytics_ecommerce_invalid', $event, 'currency must be a three-letter ISO 4217 code');
 			}
 		} elseif (\array_key_exists('value', $params)) {
 			throw new TInvalidDataValueException('ganalytics_ecommerce_invalid', $event, 'value needs a currency');
 		}
-		if (\in_array($event, static::TRANSACTION_EVENTS, true) && \trim((string) ($params['transaction_id'] ?? '')) === '') {
+		if (\in_array($event, static::TRANSACTION_EVENTS, true) && static::text($params['transaction_id'] ?? '') === '') {
 			throw new TInvalidDataValueException('ganalytics_ecommerce_invalid', $event, 'transaction_id is required');
 		}
 		$items = $params['items'] ?? [];
@@ -131,7 +131,7 @@ class GAnalyticsEcommerce
 		} elseif (!\is_array($item)) {
 			throw new TInvalidDataValueException('ganalytics_ecommerce_invalid', $event, 'an item must be a GAnalyticsItem or an array');
 		}
-		if (\trim((string) ($item['item_id'] ?? '')) === '' && \trim((string) ($item['item_name'] ?? '')) === '') {
+		if (static::text($item['item_id'] ?? '') === '' && static::text($item['item_name'] ?? '') === '') {
 			throw new TInvalidDataValueException('ganalytics_ecommerce_invalid', $event, 'an item needs an item_id or an item_name');
 		}
 		foreach (static::ITEM_NUMBER_PARAMS as $name => $integer) {
@@ -140,6 +140,15 @@ class GAnalyticsEcommerce
 			}
 		}
 		return $item;
+	}
+
+	/**
+	 * @param mixed $value A text parameter.
+	 * @return string The trimmed text; empty for a value that is no text.
+	 */
+	protected static function text(mixed $value): string
+	{
+		return \is_scalar($value) || $value instanceof \Stringable ? \trim((string) $value) : '';
 	}
 
 	/**
@@ -152,7 +161,7 @@ class GAnalyticsEcommerce
 	 */
 	protected static function number(string $event, string $name, mixed $value, bool $integer): float|int
 	{
-		if (!\is_numeric($value) || ($integer && (float) $value !== (float) (int) $value)) {
+		if (!\is_numeric($value) || !\is_finite((float) $value) || ($integer && (float) $value !== (float) (int) $value)) {
 			throw new TInvalidDataValueException('ganalytics_ecommerce_invalid', $event, $name . ' must be ' . ($integer ? 'an integer' : 'a number'));
 		}
 		return $integer ? (int) $value : (float) $value;

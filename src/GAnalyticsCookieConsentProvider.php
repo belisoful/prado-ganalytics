@@ -64,7 +64,7 @@ class GAnalyticsCookieConsentProvider extends TModule implements IGAnalyticsCons
 	{
 		if ($this->_state === null) {
 			$cookie = $this->getApplication()->getRequest()->getCookies()->findCookieByName($this->getCookieName());
-			$this->_state = $cookie === null ? [] : static::normalizeState(\json_decode((string) $cookie->getValue(), true));
+			$this->_state = $cookie === null ? [] : static::normalizeState(\is_string($cookie->getValue()) ? \json_decode($cookie->getValue(), true) : null);
 		}
 		return $this->_state;
 	}

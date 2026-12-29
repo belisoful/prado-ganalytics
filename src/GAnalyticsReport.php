@@ -11,6 +11,7 @@
 namespace belisoful\GAnalytics;
 
 use Prado\TComponent;
+use Prado\Web\THttpUtility;
 
 /**
  * GAnalyticsReport class.
@@ -22,7 +23,7 @@ use Prado\TComponent;
  *
  * ```php
  * $report = $module->runReport(['activeUsers', 'screenPageViews'], ['pagePath']);
- * $this->Grid->setDataSource($report->getRows());   // [['pagePath' => '/Home', 'activeUsers' => 12, 'screenPageViews' => 40], …]
+ * $this->Grid->setDataSource($report->getEncodedRows());   // [['pagePath' => '/Home', 'activeUsers' => 12, 'screenPageViews' => 40], …]
  * $this->Grid->dataBind();
  * ```
  *
@@ -106,6 +107,20 @@ class GAnalyticsReport extends TComponent implements \IteratorAggregate, \Counta
 	public function getRows(): array
 	{
 		return $this->_rows ??= $this->convertRows((array) ($this->_response['rows'] ?? []));
+	}
+
+	/**
+	 * Returns the rows with their text HTML-encoded, for a control that renders a value as it is,
+	 * such as a {@see \Prado\Web\UI\WebControls\TDataGrid}. A visitor's browser sends the page
+	 * title and other dimension values, so they are not to be trusted as HTML.
+	 * @return array<int, array<string, mixed>> The rows; numbers stay numbers.
+	 */
+	public function getEncodedRows(): array
+	{
+		return \array_map(
+			static fn (array $row): array => \array_map(static fn ($value) => \is_string($value) ? THttpUtility::htmlEncode($value) : $value, $row),
+			$this->getRows()
+		);
 	}
 
 	/**

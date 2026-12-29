@@ -85,7 +85,6 @@ class GAnalyticsTrackingTest extends TestCase
 		$this->_app->setService(new TPageService());
 		foreach (['_modules' => [], '_cache' => null] as $name => $isolated) {
 			$property = new \ReflectionProperty(TApplication::class, $name);
-			$property->setAccessible(true);
 			$this->_snapshot[$name] = $property->getValue($this->_app);
 			$property->setValue($this->_app, $isolated);
 		}
@@ -103,7 +102,6 @@ class GAnalyticsTrackingTest extends TestCase
 		// The application's modules and cache are shared by every test class; the snapshot restores them.
 		foreach ($this->_snapshot as $name => $value) {
 			$property = new \ReflectionProperty(TApplication::class, $name);
-			$property->setAccessible(true);
 			$property->setValue($this->_app, $value);
 		}
 		$this->_app->setService($this->_previousService);
@@ -288,7 +286,6 @@ class GAnalyticsTrackingTest extends TestCase
 	private function endScript(TPage $page, string $key): string
 	{
 		$property = new \ReflectionProperty($page->getClientScript(), '_endScripts');
-		$property->setAccessible(true);
 		return (string) $property->getValue($page->getClientScript())[$key];
 	}
 

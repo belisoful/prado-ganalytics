@@ -260,7 +260,7 @@ class GAnalyticsShellAction extends TShellAction
 					$writer->writeLine('  ' . \json_encode($message, JSON_UNESCAPED_SLASHES), [TShellWriter::RED]);
 				}
 			} else {
-				$writer->writeLine('  ' . \trim($response));
+				$writer->writeLine('  ' . static::printable(\trim($response)));
 			}
 		}
 		$writer->writeLine();
@@ -323,7 +323,7 @@ class GAnalyticsShellAction extends TShellAction
 				$properties = [];
 				foreach ($admin->listAccountSummaries() as $account) {
 					$writer->write(($account['account'] ?? '') . '  ');
-					$writer->writeLine((string) ($account['displayName'] ?? ''), [TShellWriter::BOLD]);
+					$writer->writeLine(static::printable($account['displayName'] ?? ''), [TShellWriter::BOLD]);
 					foreach ((array) ($account['propertySummaries'] ?? []) as $property) {
 						$properties[] = $property;
 					}
@@ -331,7 +331,7 @@ class GAnalyticsShellAction extends TShellAction
 			}
 			foreach ($properties as $property) {
 				$writer->write('  ' . ($property['property'] ?? '') . '  ');
-				$writer->writeLine((string) ($property['displayName'] ?? ''), [TShellWriter::GREEN]);
+				$writer->writeLine(static::printable($property['displayName'] ?? ''), [TShellWriter::GREEN]);
 				foreach ($admin->listDataStreams((string) ($property['property'] ?? '')) as $stream) {
 					$measurementId = $stream['webStreamData']['measurementId'] ?? null;
 					$writer->writeLine('    ' . ($stream['name'] ?? '') . '  ' . ($stream['type'] ?? '') . ($measurementId !== null ? '  ' . $measurementId : ''));
@@ -410,20 +410,21 @@ class GAnalyticsShellAction extends TShellAction
 		$writer->writeLine();
 		$writer->writeLine($title . ' (' . $report->getRowCount() . ' rows)', [TShellWriter::BOLD]);
 		$columns = $report->getColumns();
+		$headings = \array_map(static::printable(...), $columns);
 		if (\count($report) === 0) {
 			$writer->writeLine('  (no rows)');
 		} else {
-			$widths = \array_map('strlen', $columns);
+			$widths = \array_map('strlen', $headings);
 			$rows = [];
 			foreach ($report as $row) {
 				$cells = [];
 				foreach ($columns as $i => $column) {
-					$cells[] = (string) ($row[$column] ?? '');
+					$cells[] = static::printable($row[$column] ?? '');
 					$widths[$i] = \max($widths[$i], \strlen(\end($cells)));
 				}
 				$rows[] = $cells;
 			}
-			$writer->writeLine('  ' . \implode('  ', \array_map(fn ($column, $i) => $writer->pad($column, $widths[$i]), $columns, \array_keys($columns))), [TShellWriter::UNDERLINE]);
+			$writer->writeLine('  ' . \implode('  ', \array_map(fn ($column, $i) => $writer->pad($column, $widths[$i]), $headings, \array_keys($headings))), [TShellWriter::UNDERLINE]);
 			foreach ($rows as $cells) {
 				$writer->writeLine('  ' . \implode('  ', \array_map(fn ($cell, $i) => $writer->pad($cell, $widths[$i]), $cells, \array_keys($cells))));
 			}
@@ -444,11 +445,22 @@ class GAnalyticsShellAction extends TShellAction
 			return [];
 		}
 		$decoded = \json_decode($json, true);
-		if (!\is_array($decoded)) {
+		if (!\is_array($decoded) || ($decoded !== [] && \array_is_list($decoded))) {
 			$this->getWriter()->writeError("The {$what} must be a JSON object; got: {$json}");
 			return null;
 		}
 		return $decoded;
+	}
+
+	/**
+	 * Replaces the control characters of text from outside, such as a page title a visitor chose,
+	 * so it cannot send escape sequences to the terminal.
+	 * @param mixed $value The value to print.
+	 * @return string The text, each control character (C0, DEL, C1) a `?`.
+	 */
+	protected static function printable(mixed $value): string
+	{
+		return (string) \preg_replace('/[\x00-\x1F\x7F]|\xC2[\x80-\x9F]/', '?', (string) $value);
 	}
 
 	/**

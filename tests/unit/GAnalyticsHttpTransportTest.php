@@ -67,4 +67,19 @@ class GAnalyticsHttpTransportTest extends TestCase
 		self::assertSame('application/json', $echo['headers']['CONTENT_TYPE']);
 		self::assertSame('1.2', \json_decode($echo['body'], true)['client_id']);
 	}
+
+	public function testARedirectIsNotFollowed()
+	{
+		$probe = new TransportProbe();
+		[$status] = $probe->send('GET', self::$server->url('/from?status=302&location=' . \rawurlencode('/to')), ['Authorization: Bearer secret'], null);
+		self::assertSame(302, $status);
+	}
+
+	public function testTheTimeoutCoversTheWholeBody()
+	{
+		$probe = new TransportProbe();
+		$start = \microtime(true);
+		self::assertSame([0, null], $probe->send('GET', self::$server->url('/slow?drip=20'), [], null, 0.5));
+		self::assertLessThan(2.0, \microtime(true) - $start);
+	}
 }

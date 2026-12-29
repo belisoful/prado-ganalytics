@@ -36,7 +36,6 @@ class GAnalyticsPrivacyConsentProviderTest extends TestCase
 		// The application never forgets a module; the ones this test added are removed so the
 		// provider's discovery of "the first" module sees only its own test's modules.
 		$property = new \ReflectionProperty(TApplication::class, '_modules');
-		$property->setAccessible(true);
 		$modules = $property->getValue($this->_app);
 		foreach ($this->_ids as $id) {
 			unset($modules[$id]);
@@ -269,5 +268,19 @@ class FakeConsentChange extends TEventParameter
 	public function getCurrent(): array
 	{
 		return $this->current;
+	}
+
+	public function testAPartialGrantDoesNotWidenToTheCategory()
+	{
+		$consent = new FakePrivacyConsentModule([]);
+		$this->register('privacy-consent-partial', $consent);
+		$provider = new GAnalyticsPrivacyConsentProvider();
+		$provider->setConsentState(['ad_storage' => 'granted']);
+		$this->assertSame([], $consent->sets, 'ad_user_data and ad_personalization were not granted');
+		$provider->setConsentState(['ad_storage' => 'denied']);
+		$provider->setConsentState(['ad_storage' => 'granted', 'ad_user_data' => 'granted', 'ad_personalization' => 'granted']);
+		$this->assertSame([[['marketing' => false], 'api'], [['marketing' => true], 'api']], $consent->sets);
+		$this->expectException(TInvalidDataValueException::class);
+		$provider->setCategoryMap('["analytics"]');
 	}
 }

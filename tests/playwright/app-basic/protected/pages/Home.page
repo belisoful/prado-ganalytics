@@ -7,6 +7,7 @@
 	<com:TActiveButton ID="track" Text="Track" OnCallback="trackClick" />
 	<com:TActiveButton ID="grant" Text="Grant by callback" OnCallback="grantConsent" />
 	<com:TButton ID="grantPost" Text="Grant by postback" OnClick="grantConsent" />
+	<com:TActiveButton ID="revoke" Text="Revoke by callback" OnCallback="revokeConsent" />
 	<com:TActiveLabel ID="status" Text="idle" />
 </com:TForm>
 </body>

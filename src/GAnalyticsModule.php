@@ -29,6 +29,7 @@ use Prado\Web\HttpHeaders\TCspDirective;
 use Prado\Web\HttpHeaders\THttpHeaderCsp;
 use Prado\Web\HttpHeaders\THttpHeadersManager;
 use Prado\Web\Javascripts\TJavaScript;
+use Prado\Web\Javascripts\TJavaScriptLiteral;
 use Prado\Web\Services\TPageService;
 use Prado\Web\UI\JuiControls\TJuiAutoComplete;
 use Prado\Web\UI\TPage;
@@ -185,7 +186,7 @@ class GAnalyticsModule extends TPluginModule
 	public const NOSCRIPT_ID = 'gtmNoScript';
 
 	/** The accepted container id form. */
-	public const CONTAINER_ID_PATTERN = '/^GTM-[A-Z0-9]{4,12}$/';
+	public const CONTAINER_ID_PATTERN = '/^GTM-[A-Z0-9]{4,12}$/D';
 
 	/** The default shell action class registered with a {@see TShellApplication}. */
 	public const DEFAULT_SHELL_CLASS = GAnalyticsShellAction::class;
@@ -204,6 +205,18 @@ class GAnalyticsModule extends TPluginModule
 
 	/** The global function a page without the tag carries in basic mode, and its script key. */
 	public const LOADER_FUNCTION = 'pradoGAnalyticsLoadTag';
+
+	/** The global function of a basic mode page that runs a gtag call when the page carries the tag. */
+	public const CALL_FUNCTION = 'pradoGAnalyticsCall';
+
+	/** The most deferred calls a session holds; the oldest are dropped beyond it. */
+	public const MAX_DEFERRED_CALLS = 100;
+
+	/** The label that separates the key of the derived user ids from the validation key's other uses. */
+	public const USER_ID_KEY_LABEL = 'belisoful/ganalytics:user_id';
+
+	/** The most seconds {@see runCachedReport()} shares a refused request. */
+	public const FAILURE_EXPIRE = 30;
 
 	/** The prefix of the application cache keys of {@see runCachedReport()}. */
 	public const CACHE_KEY_PREFIX = 'belisoful/ganalytics:report:';
@@ -236,16 +249,16 @@ class GAnalyticsModule extends TPluginModule
 	 * The accepted Measurement ID form: a one to three letter prefix (`G`, `AW`, `DC`, `GT`, `UA`), a dash,
 	 * and dash-separated groups of capital letters and digits.
 	 */
-	public const MEASUREMENT_ID_PATTERN = '/^[A-Z]{1,3}-[A-Z0-9]+(?:-[A-Z0-9]+)*$/';
+	public const MEASUREMENT_ID_PATTERN = '/^[A-Z]{1,3}-[A-Z0-9]+(?:-[A-Z0-9]+)*$/D';
 
 	/** The longest Measurement ID accepted. */
 	public const MEASUREMENT_ID_MAX_LENGTH = 40;
 
 	/** The accepted data layer name form: a JavaScript identifier. */
-	public const DATA_LAYER_NAME_PATTERN = '/^[A-Za-z_$][A-Za-z0-9_$]*$/';
+	public const DATA_LAYER_NAME_PATTERN = '/^[A-Za-z_$][A-Za-z0-9_$]*$/D';
 
 	/** The accepted GA4 event name form: a letter, then up to 39 letters, digits or underscores. */
-	public const EVENT_NAME_PATTERN = '/^[A-Za-z][A-Za-z0-9_]{0,39}$/';
+	public const EVENT_NAME_PATTERN = '/^[A-Za-z][A-Za-z0-9_]{0,39}$/D';
 
 	/** The Google hosts a Content Security Policy needs for the tag, by directive. */
 	public const CSP_SOURCES = [
@@ -389,6 +402,9 @@ class GAnalyticsModule extends TPluginModule
 	/** @var bool Whether basic consent mode held the tag back when the page was armed. */
 	private bool $_tagHeld = false;
 
+	/** @var bool Whether a handler of {@see onPreRegisterScript} left the current page without the tag. */
+	private bool $_pageSkipped = false;
+
 	// =========================================================================
 	// Lifecycle
 	// =========================================================================
@@ -512,14 +528,15 @@ class GAnalyticsModule extends TPluginModule
 	 * Protocol with `description` (the class and message, cut to {@see PARAM_MAX_LENGTH}),
 	 * `fatal`, `error_type`, and `status_code` for a {@see THttpException}. The page will not
 	 * render, so the event goes server side. Without an {@see getApiSecret() ApiSecret} a notice
-	 * is logged. A failure to send is logged and never disturbs the error handling.
+	 * is logged. Nothing is sent while the module is {@see getIsActive() inactive}, or in basic
+	 * consent mode before consent. A failure to send is logged and never disturbs the error handling.
 	 * @param mixed $sender The application.
 	 * @param mixed $param The throwable.
 	 * @return bool Whether the event was sent.
 	 */
 	public function errorHandler($sender, $param): bool
 	{
-		if (!($param instanceof \Throwable)) {
+		if (!($param instanceof \Throwable) || !$this->getIsActive()) {
 			return false;
 		}
 		if ($this->getApiSecret() === null) {
@@ -527,6 +544,10 @@ class GAnalyticsModule extends TPluginModule
 			return false;
 		}
 		try {
+			if (!$this->getIsConsentGranted()) {
+				Prado::log('The exception was not reported: basic consent mode, and the visitor has not consented.', TLogger::NOTICE, static::class);
+				return false;
+			}
 			return $this->sendEvent('exception', $this->getExceptionParams($param));
 		} catch (\Throwable $e) {
 			Prado::log('Reporting an exception to Google Analytics failed: ' . $e->getMessage(), TLogger::WARNING, static::class);
@@ -655,7 +676,10 @@ class GAnalyticsModule extends TPluginModule
 		}
 		$param = new TEventParameter($page);
 		$this->onPreRegisterScript($param);
-		if ($param->getStopped()) {
+		$this->_pageSkipped = $param->getStopped();
+		if ($this->_pageSkipped) {
+			$this->_page = null;
+			$this->_calls = [];
 			return false;
 		}
 		$page->attachEventHandler('onPreRenderComplete', [$this, 'preRenderCompleteHandler']);
@@ -708,9 +732,13 @@ class GAnalyticsModule extends TPluginModule
 	 *
 	 * | Request | Consent granted | Not granted |
 	 * |---|---|---|
-	 * | full page | the tag is registered | the loader function is registered instead; the calls are dropped ({@see dropCalls()}) |
-	 * | callback, tag held back when armed | the loader function loads the tag ({@see getTagLoaderOptions()}) | the calls are dropped |
-	 * | callback, tag on the page | the calls run | the calls run (a withdrawal's update reaches Google) |
+	 * | full page | the tag is registered, and the loader function marked as loaded | the loader function is registered instead; the calls are dropped ({@see dropCalls()}) |
+	 * | callback, consent granted when armed | the loader function runs, then the calls | the calls run if the page has the tag (a withdrawal's update reaches Google) |
+	 * | callback, no consent when armed | the loader function runs, then the calls | the `consent` calls run if the page has the tag; the others are dropped |
+	 *
+	 * The server does not know whether the open page has the tag, since the consent may have
+	 * changed in another tab. The browser does: the loader function ({@see getTagLoaderOptions()})
+	 * loads the tag once per page, and {@see CALL_FUNCTION} runs a call only with the tag.
 	 * @param mixed $sender The page raising the event.
 	 * @param mixed $param The event parameter.
 	 */
@@ -720,27 +748,39 @@ class GAnalyticsModule extends TPluginModule
 			return;
 		}
 		$granted = $this->getIsConsentGranted();
+		$basic = $this->getConsentMode() === static::CONSENT_MODE_BASIC;
 		if (!$sender->getIsCallback()) {
 			if ($granted) {
 				$this->registerTag($sender);
-			} else {
-				$this->registerTagLoader($sender);
+			}
+			if ($basic) {
+				$this->registerTagLoader($sender, $granted);
 			}
 			if ($this->getTrackClicks()) {
 				$this->registerClickScript($sender);
 			}
-		} elseif ($granted && $this->_tagHeld) {
+		} elseif ($granted && $basic) {
 			$sender->getCallbackClient()->callClientFunction(static::LOADER_FUNCTION, [$this->getTagLoaderOptions($sender)]);
-			$this->_tagHeld = false;
 		}
 		if ($this->getTrackValidationErrors()) {
 			$this->trackValidationErrors($sender);
 		}
-		if ($granted || ($sender->getIsCallback() && !$this->_tagHeld)) {
+		if ($granted) {
 			$this->flushCalls($sender);
-		} else {
-			$this->dropCalls();
+			return;
 		}
+		if (!$sender->getIsCallback()) {
+			$this->dropCalls();
+			return;
+		}
+		if ($this->_tagHeld) {
+			$isConsent = static fn (array $args): bool => $args[0] === 'consent';
+			$updates = \array_values(\array_filter($this->_calls, $isConsent));
+			$this->_calls = \array_values(\array_filter($this->_calls, static fn (array $args): bool => !$isConsent($args)));
+			$this->dropCalls();
+			$this->_calls = $updates;
+		}
+		$this->flushCalls($sender, true);
 	}
 
 	/**
@@ -780,35 +820,41 @@ class GAnalyticsModule extends TPluginModule
 	}
 
 	/**
-	 * Registers the loader function ({@see getTagLoaderFunctionScript()}) on a page that renders
-	 * without the tag in basic consent mode: in the head with a `THead`, at the beginning of the
+	 * Registers the loader function ({@see getTagLoaderFunctionScript()}) on a page in basic
+	 * consent mode: in the head with a `THead`, at the beginning of the
 	 * form without one.
 	 * @param TPage $page The page.
+	 * @param bool $loaded Whether the page carries the tag already.
 	 */
-	public function registerTagLoader(TPage $page): void
+	public function registerTagLoader(TPage $page, bool $loaded = false): void
 	{
 		$cs = $page->getClientScript();
 		if ($page->getHead() !== null) {
-			$cs->registerHeadScript(static::LOADER_FUNCTION, $this->getTagLoaderFunctionScript());
+			$cs->registerHeadScript(static::LOADER_FUNCTION, $this->getTagLoaderFunctionScript($loaded));
 		} else {
-			$cs->registerBeginScript(static::LOADER_FUNCTION, $this->getTagLoaderFunctionScript());
+			$cs->registerBeginScript(static::LOADER_FUNCTION, $this->getTagLoaderFunctionScript($loaded));
 		}
 	}
 
 	/**
-	 * Returns the loader function a page without the tag carries in basic consent mode. It holds
+	 * Returns the loader function a page carries in basic consent mode, and {@see CALL_FUNCTION},
+	 * which runs a gtag call only when the page has the tag. The loader function holds
 	 * no Google code and makes no request until it is called with {@see getTagLoaderOptions()}:
 	 * then it creates the data layer and the global `gtag`, runs the calls (a `js` call gets the
-	 * current date), marks `gtm.start` for a container, and inserts the script elements.
+	 * current date), marks `gtm.start` for a container, and inserts the script elements. It loads
+	 * the tag once: a further call, or a call on a page that carries the tag, does nothing.
+	 * @param bool $loaded Whether the page carries the tag already.
 	 * @return string The script, without `<script>` tags.
 	 */
-	public function getTagLoaderFunctionScript(): string
+	public function getTagLoaderFunctionScript(bool $loaded = false): string
 	{
-		return 'window.' . static::LOADER_FUNCTION . '=function(o){var w=window,d=document,l=o.layer,i,c,s;'
+		return '(function(w,d){var f=w.' . static::LOADER_FUNCTION . '=function(o){if(f.loaded){return;}f.loaded=true;var l=o.layer,i,c,s;'
 			. 'w[l]=w[l]||[];if(!w.gtag){w.gtag=function(){w[l].push(arguments);};}'
 			. "for(i=0;i<o.calls.length;i++){c=o.calls[i];if(c[0]==='js'){c=['js',new Date()];}w.gtag.apply(w,c);}"
 			. "if(o.gtm){w[l].push({'gtm.start':new Date().getTime(),event:'gtm.js'});}"
-			. "for(i=0;i<o.scripts.length;i++){s=d.createElement('script');s.async=true;s.src=o.scripts[i];d.head.appendChild(s);}};";
+			. "for(i=0;i<o.scripts.length;i++){s=d.createElement('script');s.async=true;s.src=o.scripts[i];d.head.appendChild(s);}};"
+			. 'f.loaded=' . ($loaded ? 'true' : 'false') . ';'
+			. 'w.' . static::CALL_FUNCTION . "=function(){if(f.loaded&&typeof w.gtag==='function'){w.gtag.apply(w,arguments);}};})(window,document);";
 	}
 
 	/**
@@ -901,7 +947,8 @@ class GAnalyticsModule extends TPluginModule
 	 * {@see THttpHeadersManager} module in the application. A directive is amended when it exists,
 	 * or when `default-src` exists (the directive is then created from `default-src`, so the
 	 * fallback the browser applied stays in force); a policy that restricts neither is left alone,
-	 * as is a header whose policies are a raw string.
+	 * as is a header whose policies are a raw string. A `script-src-elem` directive, which the
+	 * browser prefers over `script-src` for script elements, is amended when it exists.
 	 * @return int The number of CSP headers amended.
 	 */
 	public function amendCspPolicies(): int
@@ -931,8 +978,14 @@ class GAnalyticsModule extends TPluginModule
 			return false;
 		}
 		$changed = false;
-		foreach ($this->getCspSources() as $directive => $sources) {
-			$current = $csp->getPolicy($directive) ?? $csp->getPolicy(TCspDirective::DefaultSrc);
+		$directives = $this->getCspSources();
+		if ($csp->hasPolicy(TCspDirective::ScriptSrcElem)) {
+			$directives[TCspDirective::ScriptSrcElem] = $directives[TCspDirective::ScriptSrc];
+		}
+		foreach ($directives as $directive => $sources) {
+			$current = $csp->getPolicy($directive)
+				?? ($directive === TCspDirective::FrameSrc ? $csp->getPolicy(TCspDirective::ChildSrc) : null)
+				?? $csp->getPolicy(TCspDirective::DefaultSrc);
 			if ($current === null) {
 				continue;
 			}
@@ -951,12 +1004,14 @@ class GAnalyticsModule extends TPluginModule
 	/**
 	 * Returns the hosts a Content Security Policy needs for the tag, by directive:
 	 * {@see CSP_SOURCES}, plus the {@see getTagUrl() TagUrl} and {@see getContainerUrl() ContainerUrl}
-	 * origins under `script-src`, `connect-src` and `img-src` when they are not Google Tag Manager hosts.
+	 * origins under `script-src`, `connect-src` and `img-src` when they are not Google Tag Manager hosts,
+	 * and, with a container and its `<noscript>` frame, the {@see getContainerUrl() ContainerUrl} origin under `frame-src`.
 	 * @return array<string, string[]> The sources by directive name.
 	 */
 	public function getCspSources(): array
 	{
 		$sources = static::CSP_SOURCES;
+		$frames = ['https://*.googletagmanager.com'];
 		foreach ([$this->getTagUrl(), $this->getContainerUrl()] as $url) {
 			$parts = \parse_url($url);
 			$host = \strtolower($parts['host'] ?? '');
@@ -969,6 +1024,12 @@ class GAnalyticsModule extends TPluginModule
 					$sources[$directive][] = $origin;
 				}
 			}
+			if ($url === $this->getContainerUrl()) {
+				$frames = [$origin];
+			}
+		}
+		if ($this->getContainerId() !== null && $this->getContainerNoScript()) {
+			$sources[TCspDirective::FrameSrc] = $frames;
 		}
 		return $sources;
 	}
@@ -1038,7 +1099,8 @@ class GAnalyticsModule extends TPluginModule
 	/**
 	 * Queues a gtag call; see {@see trackEvent()} for the delivery rules. While the module is
 	 * not {@see getIsActive() active} or has no {@see getHasTag() tag}, no page ever delivers a
-	 * call, so the call is dropped with a notice instead of piling up in the session.
+	 * call, so the call is dropped with a notice instead of piling up in the session. On a page a
+	 * handler of {@see onPreRegisterScript} left without the tag, only a deferred call is kept.
 	 * @param array<int, mixed> $args The gtag arguments; the first is the command, a string.
 	 * @param bool $deferred Whether the call is delivered on the next page instead of this one.
 	 * @throws TInvalidDataValueException When there is no command or it is not a string, or the Measurement ID read from the application parameter is not valid.
@@ -1051,6 +1113,10 @@ class GAnalyticsModule extends TPluginModule
 		}
 		if (!$this->getIsActive() || !$this->getHasTag()) {
 			Prado::log('The module is inactive or has no tag; the gtag call ' . \json_encode($args[0]) . ' was dropped.', TLogger::NOTICE, static::class);
+			return;
+		}
+		if ($this->_pageSkipped && !$deferred) {
+			Prado::log('The page runs without the tag; the gtag call ' . \json_encode($args[0]) . ' was dropped.', TLogger::NOTICE, static::class);
 			return;
 		}
 		if ($deferred || $this->_page === null || $this->_flushed) {
@@ -1072,11 +1138,14 @@ class GAnalyticsModule extends TPluginModule
 	 * Delivers the queued calls, the deferred ones from the session first, on a page: on a
 	 * callback request each call runs through the page's callback client, as `gtag(…)` or as the
 	 * data layer push of a container-only event; otherwise the calls are registered as one script
-	 * block at the end of the form. Later calls in this request are deferred to the next page.
+	 * block at the end of the form, or in the head on a page without a form. A page with neither
+	 * delivers nothing, so its calls wait for the next page and a notice is logged. Later calls in
+	 * this request are deferred to the next page.
 	 * @param TPage $page The page receiving the calls.
+	 * @param bool $guarded Whether a callback's calls run only when the open page has the tag, in basic consent mode.
 	 * @return int The number of calls delivered.
 	 */
-	public function flushCalls(TPage $page): int
+	public function flushCalls(TPage $page, bool $guarded = false): int
 	{
 		$calls = \array_merge($this->loadDeferredCalls(), $this->_calls);
 		$this->_calls = [];
@@ -1088,13 +1157,20 @@ class GAnalyticsModule extends TPluginModule
 			$client = $page->getCallbackClient();
 			foreach ($calls as $args) {
 				if ($this->isDataLayerCall($args)) {
-					$client->evaluateScript($this->getCallsScript([$args]));
+					$script = $this->getCallsScript([$args]);
+					$client->evaluateScript($guarded ? 'if(window.' . static::LOADER_FUNCTION . '&&' . static::LOADER_FUNCTION . '.loaded){' . $script . '}' : $script);
 				} else {
-					$client->callClientFunction('gtag', $args);
+					$client->callClientFunction($guarded ? static::CALL_FUNCTION : 'gtag', $this->ensureEncodable($args));
 				}
 			}
-		} else {
+		} elseif ($page->getForm() !== null) {
 			$page->getClientScript()->registerEndScript(static::CALLS_SCRIPT_KEY, $this->getCallsScript($calls));
+		} elseif ($page->getHead() !== null) {
+			$page->getClientScript()->registerHeadScript(static::CALLS_SCRIPT_KEY, $this->getCallsScript($calls));
+		} else {
+			Prado::log('The page has neither a form nor a head; ' . \count($calls) . ' gtag call(s) wait for the next page.', TLogger::NOTICE, static::class);
+			$this->storeDeferredCalls($calls);
+			return 0;
 		}
 		return \count($calls);
 	}
@@ -1111,12 +1187,74 @@ class GAnalyticsModule extends TPluginModule
 		foreach ($calls as $args) {
 			if ($this->isDataLayerCall($args)) {
 				$event = ['event' => $args[1]] + (\is_array($args[2] ?? null) ? $args[2] : []);
-				$lines[] = $this->getDataLayerName() . '.push(' . TJavaScript::encode($event) . ');';
+				$lines[] = $this->getDataLayerName() . '.push(' . static::encodeScript($event) . ');';
 			} else {
-				$lines[] = 'gtag(' . \implode(', ', \array_map(fn ($arg) => TJavaScript::encode($arg), $args)) . ');';
+				$lines[] = 'gtag(' . \implode(', ', \array_map(fn ($arg) => static::encodeScript($arg), $args)) . ');';
 			}
 		}
 		return \implode("\n", $lines);
+	}
+
+	/**
+	 * Encodes a value as a JavaScript expression that is safe inside a script element. Unlike
+	 * {@see TJavaScript::encode()}, the names of a map are encoded as its values are, an empty
+	 * string is kept, and a byte sequence that is not valid in the application's charset becomes
+	 * U+FFFD instead of an exception. A {@see TJavaScriptLiteral} is written as it is.
+	 * @param mixed $value The value.
+	 * @return string The expression.
+	 */
+	public static function encodeScript(mixed $value): string
+	{
+		if ($value instanceof TJavaScriptLiteral) {
+			return $value->toJavaScriptLiteral();
+		}
+		if (\is_object($value)) {
+			$value = \get_object_vars($value);
+		}
+		if (\is_array($value)) {
+			if (\array_is_list($value)) {
+				return '[' . \implode(',', \array_map(static fn ($item) => static::encodeScript($item), $value)) . ']';
+			}
+			$entries = [];
+			foreach ($value as $name => $item) {
+				// quoteString() escapes both quotes inside the string, so its own quotes can be replaced.
+				$entries[] = "'" . \substr(static::quoteText((string) $name), 1, -1) . "':" . static::encodeScript($item);
+			}
+			return '{' . \implode(',', $entries) . '}';
+		}
+		if (\is_string($value)) {
+			return static::quoteText($value);
+		}
+		return \is_float($value) && \is_nan($value) ? 'NaN' : TJavaScript::encode($value);
+	}
+
+	/**
+	 * @param string $text A string.
+	 * @return string The JavaScript string literal in double quotes; invalid bytes become U+FFFD.
+	 */
+	protected static function quoteText(string $text): string
+	{
+		try {
+			return TJavaScript::quoteString($text);
+		} catch (\JsonException $e) {
+			return (string) \json_encode($text, JSON_HEX_QUOT | JSON_HEX_APOS | JSON_HEX_TAG | JSON_INVALID_UTF8_SUBSTITUTE);
+		}
+	}
+
+	/**
+	 * Returns call arguments the callback response can carry: PRADO refuses a response with
+	 * invalid bytes, so those become U+FFFD.
+	 * @param array<int, mixed> $args The gtag arguments.
+	 * @return array<int, mixed> The arguments, unchanged when they encode.
+	 */
+	protected function ensureEncodable(array $args): array
+	{
+		try {
+			TJavaScript::jsonEncode($args);
+			return $args;
+		} catch (\JsonException $e) {
+			return (array) \json_decode((string) \json_encode($args, JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR), true);
+		}
 	}
 
 	/**
@@ -1146,8 +1284,8 @@ class GAnalyticsModule extends TPluginModule
 	}
 
 	/**
-	 * Appends calls to the deferred calls in the session store. Without a store the calls are
-	 * dropped and a notice is logged.
+	 * Appends calls to the deferred calls in the session store, which keeps the newest
+	 * {@see MAX_DEFERRED_CALLS}. Without a store the calls are dropped. Either is logged as a notice.
 	 * @param array<int, array<int, mixed>> $calls The calls to defer.
 	 */
 	protected function storeDeferredCalls(array $calls): void
@@ -1158,7 +1296,12 @@ class GAnalyticsModule extends TPluginModule
 			return;
 		}
 		$existing = isset($store[static::SESSION_KEY]) && \is_array($store[static::SESSION_KEY]) ? $store[static::SESSION_KEY] : [];
-		$store[static::SESSION_KEY] = \array_merge(\array_values($existing), $calls);
+		$calls = \array_merge(\array_values($existing), $calls);
+		if (($excess = \count($calls) - static::MAX_DEFERRED_CALLS) > 0) {
+			Prado::log($excess . ' deferred gtag call(s) dropped: the session holds the most allowed.', TLogger::NOTICE, static::class);
+			$calls = \array_slice($calls, $excess);
+		}
+		$store[static::SESSION_KEY] = $calls;
 	}
 
 	/**
@@ -1241,13 +1384,15 @@ class GAnalyticsModule extends TPluginModule
 	}
 
 	/**
-	 * Returns the visitor's GA4 client id from the request's `_ga` cookie.
+	 * Returns the visitor's GA4 client id from the request's `_ga` cookie. Google's script writes
+	 * that cookie, unsigned, so it is read past PRADO's cookie validation, which would discard it.
 	 * @return ?string The client id, or null when the request has no `_ga` cookie.
 	 */
 	public function getClientId(): ?string
 	{
 		$cookie = $this->getApplication()->getRequest()->getCookies()->findCookieByName('_ga');
-		return $cookie === null ? null : GAnalyticsMeasurementProtocol::clientIdFromCookie((string) $cookie->getValue());
+		$value = $cookie === null ? ($_COOKIE['_ga'] ?? null) : $cookie->getValue();
+		return \is_string($value) ? GAnalyticsMeasurementProtocol::clientIdFromCookie($value) : null;
 	}
 
 	/**
@@ -1338,7 +1483,7 @@ class GAnalyticsModule extends TPluginModule
 		}
 		$attributes = ['data-ga-event' => $name];
 		if (\count($params) > 0) {
-			$attributes['data-ga-params'] = (string) \json_encode($params, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+			$attributes['data-ga-params'] = (string) \json_encode($params, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
 		}
 		if ($on !== 'click') {
 			$attributes['data-ga-on'] = $on;
@@ -1439,7 +1584,7 @@ class GAnalyticsModule extends TPluginModule
 			];
 		}
 		$this->registerClickScript($page);
-		$page->getClientScript()->registerEndScript(static::CLICK_SCRIPT_KEY . ':' . $panel->getClientID(), static::CLICK_FUNCTION . 'Tabs(' . TJavaScript::encode($tabs) . ');');
+		$page->getClientScript()->registerEndScript(static::CLICK_SCRIPT_KEY . ':' . $panel->getClientID(), static::CLICK_FUNCTION . 'Tabs(' . static::encodeScript($tabs) . ');');
 		return \count($tabs);
 	}
 
@@ -1550,7 +1695,8 @@ class GAnalyticsModule extends TPluginModule
 	 * Runs a Data API report or realtime report request, shared through the application cache for
 	 * `$expire` seconds, so the controls of many visitors ({@see GAnalyticsReportDataSource},
 	 * {@see GAnalyticsRealtimeCounter}) cost one API request per period. The cache key holds the
-	 * property and the request. Without a cache module, or with `$expire` 0, the request runs every time.
+	 * property and the request. A refused request is shared too, for at most {@see FAILURE_EXPIRE}
+	 * seconds, so an API that is down or over its quota is not asked again by every visitor. Without a cache module, or with `$expire` 0, the request runs every time.
 	 * @param array<string, mixed> $request The request body; see {@see GAnalyticsDataApi::reportRequest()} and {@see GAnalyticsDataApi::realtimeRequest()}.
 	 * @param bool $realtime Whether it is a realtime report.
 	 * @param int $expire The seconds the response is shared.
@@ -1565,8 +1711,16 @@ class GAnalyticsModule extends TPluginModule
 		if ($cache !== null && \is_array($response = $cache->get($key))) {
 			return new GAnalyticsReport($response);
 		}
+		if ($cache !== null && \is_array($failure = $cache->get($key . ':failure'))) {
+			throw new GAnalyticsApiException((int) $failure['status'], (array) $failure['response']);
+		}
 		$api = $this->getDataApi();
-		$report = $realtime ? $api->runRealtimeReport($request) : $api->runReport($request);
+		try {
+			$report = $realtime ? $api->runRealtimeReport($request) : $api->runReport($request);
+		} catch (GAnalyticsApiException $e) {
+			$cache?->set($key . ':failure', ['status' => $e->getStatusCode(), 'response' => $e->getResponse()], \min($expire, static::FAILURE_EXPIRE));
+			throw $e;
+		}
 		if ($cache !== null) {
 			$cache->set($key, $report->getResponse(), $expire);
 		}
@@ -1842,14 +1996,14 @@ class GAnalyticsModule extends TPluginModule
 		];
 		$consent = $this->getEffectiveConsentDefaults();
 		if (\count($consent) > 0) {
-			$lines[] = "gtag('consent', 'default', " . TJavaScript::encode($consent) . ');';
+			$lines[] = "gtag('consent', 'default', " . static::encodeScript($consent) . ');';
 		}
 		if ($this->getUsesGtag()) {
 			$lines[] = "gtag('js', new Date());";
 			$id = TJavaScript::quoteString((string) $this->getMeasurementId());
 			$options = $this->getEffectiveConfigOptions($page);
 			$lines[] = \count($options) > 0
-				? "gtag('config', {$id}, " . TJavaScript::encode($options) . ');'
+				? "gtag('config', {$id}, " . static::encodeScript($options) . ');'
 				: "gtag('config', {$id});";
 			foreach ($this->getAdditionalMeasurementIds() as $additional) {
 				$lines[] = "gtag('config', " . TJavaScript::quoteString($additional) . ');';
@@ -2020,14 +2174,16 @@ class GAnalyticsModule extends TPluginModule
 
 	/**
 	 * Returns the `user_id` {@see getUserIdFromUser() UserIdFromUser} derives for a user name: the
-	 * HMAC-SHA256 of the name under the security manager's validation key. An erasure request uses
-	 * it to find a user's data after the user is gone.
+	 * HMAC-SHA256 of the name under a key derived from the security manager's validation key. The
+	 * validation key itself signs PRADO's page state, so a published HMAC under it would be a valid
+	 * signature of the name. An erasure request uses the id to find a user's data after the user is gone.
 	 * @param string $name The user name.
 	 * @return string The derived user id.
 	 */
 	public function getUserIdForName(string $name): string
 	{
-		return \hash_hmac('sha256', $name, (string) $this->getApplication()->getSecurityManager()->getValidationKey());
+		$key = \hash_hmac('sha256', static::USER_ID_KEY_LABEL, (string) $this->getApplication()->getSecurityManager()->getValidationKey(), true);
+		return \hash_hmac('sha256', $name, $key);
 	}
 
 	// =========================================================================
@@ -2331,7 +2487,7 @@ class GAnalyticsModule extends TPluginModule
 				return [];
 			}
 			$decoded = \json_decode($json, true);
-			if (\is_array($decoded)) {
+			if (\is_array($decoded) && ($decoded === [] || !\array_is_list($decoded))) {
 				return $decoded;
 			}
 		}

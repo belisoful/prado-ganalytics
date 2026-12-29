@@ -425,4 +425,19 @@ class GAnalyticsShellActionTest extends TestCase
 		self::assertStringContainsString('denied', $this->printed());
 		self::assertCount(1, $module->adminApi->requests);
 	}
+
+	public function testReportReplacesControlCharacters()
+	{
+		$module = $this->module();
+		$module->dataApi->answer([
+			'dimensionHeaders' => [['name' => 'pageTitle']],
+			'metricHeaders' => [['name' => 'activeUsers', 'type' => 'TYPE_INTEGER']],
+			'rows' => [['dimensionValues' => [['value' => "\e]0;owned\x07 \u{9B}2J é"]], 'metricValues' => [['value' => '3']]]],
+		]);
+		$action = $this->action($module);
+		$action->actionReport(['ganalytics/report', 'activeUsers', 'pageTitle']);
+		$out = $this->printed();
+		self::assertStringContainsString('?]0;owned? ?2J é', $out);
+		self::assertStringNotContainsString("\e", $out);
+	}
 }

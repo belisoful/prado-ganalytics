@@ -166,4 +166,11 @@ class GAnalyticsEcommerceTest extends TestCase
 		$behavior->trackEcommerce(new TPage(), 'add_to_cart', ['items' => [['item_id' => 'SKU-1']]], true);
 		self::assertSame([['event', 'add_to_cart', ['items' => [['item_id' => 'SKU-1']]]]], $module->deferred());
 	}
+
+	public function testValuesThatAreNoNumberOrTextAreRefused()
+	{
+		$this->refused('purchase', ['transaction_id' => 'T1', 'currency' => 'USD', 'value' => NAN, 'items' => [['item_id' => 'a']]]);
+		$this->refused('purchase', ['transaction_id' => ['T1'], 'currency' => 'USD', 'value' => 1, 'items' => [['item_id' => 'a']]]);
+		$this->refused('view_item', ['currency' => 'USD', 'value' => 1, 'items' => [['item_id' => ['a']]]]);
+	}
 }

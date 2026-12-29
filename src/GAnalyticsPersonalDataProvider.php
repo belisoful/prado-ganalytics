@@ -285,7 +285,7 @@ class GAnalyticsPersonalDataProvider extends TModule implements IPersonalDataPro
 			return $this;
 		}
 		$activity = \is_array($value) ? $value : \json_decode((string) $value, true);
-		if (!\is_array($activity)) {
+		if (!\is_array($activity) || (\is_string($value) && $activity !== [] && \array_is_list($activity))) {
 			throw new TInvalidDataValueException('ganalytics_options_invalid', 'Activity', (string) $value);
 		}
 		$this->_activity = $activity;
@@ -324,15 +324,7 @@ class GAnalyticsPersonalDataProvider extends TModule implements IPersonalDataPro
 	 */
 	public function getAnalyticsModule(): ?GAnalyticsModule
 	{
-		$app = $this->getApplication();
-		if ($this->_analyticsModule !== '') {
-			$module = $app->getModule($this->_analyticsModule);
-			return $module instanceof GAnalyticsModule ? $module : null;
-		}
-		foreach ($app->getModulesByType(GAnalyticsModule::class) as $module) {
-			return $module;
-		}
-		return null;
+		return GAnalyticsModule::findModule($this->_analyticsModule);
 	}
 
 	/**

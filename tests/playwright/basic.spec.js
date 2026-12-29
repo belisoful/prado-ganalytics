@@ -67,3 +67,43 @@ test('a grant by postback renders the page with the tag', async ({ page }) => {
 	expect(calls[0]).toEqual(['consent', 'default', { analytics_storage: 'granted', ad_storage: 'denied' }]);
 	expect(calls.at(-1)).toEqual(['consent', 'update', { analytics_storage: 'granted' }]);
 });
+
+test('consent granted in another tab loads the tag with the next callback', async ({ page, context }) => {
+	await page.goto(HOME);
+	const other = await context.newPage();
+	await stubGoogle(other);
+	await other.goto(HOME);
+	await other.getByRole('button', { name: 'Grant by callback' }).click();
+	await expect(other.getByText('consented')).toBeVisible();
+
+	await page.getByRole('button', { name: 'Track' }).click();
+	await expect(page.getByText('tracked')).toBeVisible();
+	await expect.poll(async () => (await gtagCalls(page)).at(-1)).toEqual(['event', 'early_click']);
+	expect(await page.evaluate(() => window['__googleScripts'])).toHaveLength(1);
+});
+
+for (const start of ['without', 'with']) {
+	test(`the tag loads once through grant, withdrawal and grant on a page ${start} it`, async ({ page }) => {
+		const errors = [];
+		page.on('pageerror', (error) => errors.push(error.message));
+		page.on('console', (message) => {
+			if (message.type() === 'error') {
+				errors.push(message.text());
+			}
+		});
+		await page.goto(HOME);
+		await page.getByRole('button', { name: 'Grant by callback' }).click();
+		await expect(page.getByText('consented')).toBeVisible();
+		if (start === 'with') {
+			await page.goto(HOME);
+		}
+		await page.getByRole('button', { name: 'Revoke by callback' }).click();
+		await expect(page.getByText('revoked')).toBeVisible();
+		await page.getByRole('button', { name: 'Grant by callback' }).click();
+		await expect(page.getByText('consented')).toBeVisible();
+		await expect.poll(async () => (await gtagCalls(page)).at(-1)).toEqual(['consent', 'update', { analytics_storage: 'granted' }]);
+		expect((await gtagCalls(page)).filter((call) => call[0] === 'config')).toHaveLength(1);
+		expect(await page.evaluate(() => window['__googleScripts'])).toHaveLength(1);
+		expect(errors).toEqual([]);
+	});
+}

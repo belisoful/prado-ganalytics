@@ -3,12 +3,14 @@
 namespace belisoful\GAnalytics\Test\Unit;
 
 use belisoful\GAnalytics\GAnalyticsAccessTokenCredentials;
+use belisoful\GAnalytics\GAnalyticsApiException;
 use belisoful\GAnalytics\GAnalyticsModule;
 use belisoful\GAnalytics\GAnalyticsRealtimeCounter;
 use belisoful\GAnalytics\GAnalyticsReportDataSource;
 use belisoful\GAnalytics\GAnalyticsReportDataSourceView;
 use PHPUnit\Framework\TestCase;
 use Prado\Collections\TList;
+use Prado\Caching\TMemoryCache;
 use Prado\Exceptions\TConfigurationException;
 use Prado\Exceptions\TInvalidDataValueException;
 use Prado\IO\TTextWriter;
@@ -46,7 +48,6 @@ class GAnalyticsReportControlsTest extends TestCase
 		$this->_app->setService(new TPageService());
 		foreach (['_modules' => [], '_cache' => null] as $name => $isolated) {
 			$property = new \ReflectionProperty(TApplication::class, $name);
-			$property->setAccessible(true);
 			$this->_snapshot[$name] = $property->getValue($this->_app);
 			$property->setValue($this->_app, $isolated);
 		}
@@ -57,7 +58,6 @@ class GAnalyticsReportControlsTest extends TestCase
 		// The application's modules and cache are shared by every test class; the snapshot restores them.
 		foreach ($this->_snapshot as $name => $value) {
 			$property = new \ReflectionProperty(TApplication::class, $name);
-			$property->setAccessible(true);
 			$property->setValue($this->_app, $value);
 		}
 		$this->_app->setService($this->_previousService);
@@ -320,7 +320,6 @@ class GAnalyticsReportControlsTest extends TestCase
 			\mkdir($dir);
 		}
 		$property = new \ReflectionProperty(TApplication::class, '_assetManager');
-		$property->setAccessible(true);
 		$previous = $property->getValue($this->_app);
 		$assets = new DirectoryAssetManager();
 		$assets->useDirectory($dir);
@@ -359,5 +358,41 @@ class GAnalyticsReportControlsTest extends TestCase
 		$writer = new THtmlWriter(new TTextWriter());
 		$this->withAssets(fn () => $plain->render($writer));
 		self::assertStringStartsWith('<span id="' . $plain->getClientID() . '_value">4</span>', $writer->flush(), 'no class attribute without a CssClass');
+	}
+
+	public function testDataSourceEncodesTheTextOfTheRows()
+	{
+		$module = $this->analytics();
+		$this->answer($module, [['<script>alert(1)</script>', 1]]);
+		$source = new GAnalyticsReportDataSource();
+		$source->setMetrics('screenPageViews');
+		$source->setDimensions('pagePath');
+		self::assertTrue($source->getHtmlEncode());
+		self::assertSame([['pagePath' => '&lt;script&gt;alert(1)&lt;/script&gt;', 'screenPageViews' => 1]], $source->getView('')->select(null)->toArray());
+		$this->answer($module, [['<b>', 1]]);
+		$source->setHtmlEncode('false');
+		self::assertSame([['pagePath' => '<b>', 'screenPageViews' => 1]], $source->getView('')->select(null)->toArray());
+		$this->expectException(TInvalidDataValueException::class);
+		$source->setRequestOptions('["x"]');
+	}
+
+	public function testARefusedReportIsShared()
+	{
+		$module = $this->analytics();
+		$cache = new TMemoryCache();
+		$cache->setPrimaryCache(false);
+		$this->_app->setCache($cache);
+		$module->dataApi->answer(['error' => ['message' => 'quota']], 429);
+		$counter = new GAnalyticsRealtimeCounter();
+		self::assertNull($counter->getValue());
+		self::assertNull($counter->getValue());
+		self::assertCount(1, $module->dataApi->requests, 'The refusal is not asked for again.');
+		try {
+			$module->runCachedReport(['metrics' => [['name' => 'activeUsers']]], true, 60);
+			self::fail('Expected an exception');
+		} catch (GAnalyticsApiException $e) {
+			self::assertSame(429, $e->getStatusCode());
+			self::assertStringContainsString('quota', $e->getMessage());
+		}
 	}
 }
